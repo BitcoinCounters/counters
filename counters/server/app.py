@@ -188,15 +188,44 @@ CONTENT_HEADERS = [
 SANDBOX_HEADER = ("Content-Security-Policy", "sandbox allow-scripts")
 
 
-def content_headers(ctype: str | None) -> list[tuple[str, str]]:
+# A Host header we are willing to repeat inside a policy: a name or address,
+# optionally with a port, and nothing that could end the directive or the header.
+_HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])(?::\d{1,5})?$")
+
+
+def _confining_headers(host: str | None) -> list[tuple[str, str]]:
+    """CONTENT_HEADERS with this server named outright beside `'self'`.
+
+    Safari (WebKit) gives a sandboxed document an opaque origin and then lets
+    neither `'self'` nor a scheme-less source such as `*:*/content/` match
+    anything, so a scripted counter there could fetch no other counter: a
+    player page showed its text and no film. Chrome and Firefox match both
+    against the document's URL. Naming the origin the request came to says the
+    same thing in a form all three accept, and widens nothing: in the first
+    policy it is what `'self'` already means, in the second it is this server's
+    own /content/, already inside `*:*/content/`. Both schemes are listed
+    because a proxy in front of us decides which one the visitor used."""
+    if not host or not _HOST_RE.match(host):
+        return CONTENT_HEADERS
+    own = f"http://{host} https://{host}"
+    own_content = f"http://{host}/content/ https://{host}/content/"
+    return [
+        ("Content-Security-Policy", f"default-src 'self' {own} 'unsafe-eval' 'unsafe-inline' data: blob:"),
+        ("Content-Security-Policy", f"default-src *:*/content/ {own_content} 'unsafe-eval' 'unsafe-inline' data: blob:"),
+    ] + CONTENT_HEADERS[2:]
+
+
+def content_headers(ctype: str | None, host: str | None = None) -> list[tuple[str, str]]:
     """CONTENT_HEADERS, sandboxed — for every type but PDF. A browser's own
     PDF viewer is a plugin, and a sandbox forbids plugins outright: a
     sandboxed PDF opened directly would be a blank page. It is also not a
-    document that can run script against an origin, so it loses nothing."""
+    document that can run script against an origin, so it loses nothing.
+    `host` is the request's Host header; see `_confining_headers`."""
+    headers = _confining_headers(host)
     base = (ctype or "").split(";")[0].strip().lower()
     if base == "application/pdf":
-        return CONTENT_HEADERS
-    return CONTENT_HEADERS + [SANDBOX_HEADER]
+        return headers
+    return headers + [SANDBOX_HEADER]
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1002,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             # reporting the declared content_type. Deterministic in the bytes,
             # so the content-addressed immutable cache still holds.
             ctype = sniff_media(blob) or row["content_type"] or "application/octet-stream"
-            self._send(200, ctype, blob, immutable=True, extra_headers=content_headers(ctype),
+            self._send(200, ctype, blob, immutable=True, extra_headers=content_headers(ctype, self.headers.get("Host")),
                        ranged=True)
         finally:
             store.close()
@@ -1019,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
             if stamp is None:
                 return self._send(404, "text/plain; charset=utf-8", b"not stamp-like")
             raw, mime = stamp
-            self._send(200, mime, raw, max_age=DERIVED_MAX_AGE, extra_headers=content_headers(mime))
+            self._send(200, mime, raw, max_age=DERIVED_MAX_AGE, extra_headers=content_headers(mime, self.headers.get("Host")))
         finally:
             store.close()
 
@@ -1074,7 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, "text/plain; charset=utf-8", b"content unavailable")
             ctype = sniff_media(blob) or target["content_type"] or "application/octet-stream"
             self._send(200, ctype, blob, max_age=DERIVED_MAX_AGE,
-                       extra_headers=content_headers(ctype), ranged=True)
+                       extra_headers=content_headers(ctype, self.headers.get("Host")), ranged=True)
         finally:
             store.close()
 
@@ -1178,7 +1207,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, "text/html; charset=utf-8",
                                       b"<!doctype html><meta charset=utf-8><title>404</title>content unavailable")
                 return self._send(200, ctype, blob, max_age=DERIVED_MAX_AGE,
-                                  extra_headers=content_headers(ctype))
+                                  extra_headers=content_headers(ctype, self.headers.get("Host")))
             text = None
             if kind in ("text", "code", "markdown"):
                 stamp = _stamp_payload(store, row)
