@@ -864,3 +864,36 @@ def test_icon_is_read_from_the_chain_through_this_node():
     finally:
         appmod.BitcoindClient = orig
         httpd.shutdown()
+
+
+def test_a_scripted_counter_can_fetch_content_in_safari():
+    """Safari matches neither `'self'` nor `*:*/content/` for a sandboxed
+    document, so the confining policies also name the server the request came
+    to — and only when the Host header is a plain host[:port]."""
+    from counters.server.app import CONTENT_HEADERS, content_headers
+
+    def policies(host, ctype="text/html"):
+        return [v for k, v in content_headers(ctype, host) if k == "Content-Security-Policy"]
+
+    first, second, sandbox = policies("counters.gallery")
+    assert first == ("default-src 'self' http://counters.gallery https://counters.gallery "
+                     "'unsafe-eval' 'unsafe-inline' data: blob:")
+    assert second == ("default-src *:*/content/ http://counters.gallery/content/ "
+                      "https://counters.gallery/content/ 'unsafe-eval' 'unsafe-inline' data: blob:")
+    assert sandbox == "sandbox allow-scripts"
+    assert "http://127.0.0.1:8081/content/" in policies("127.0.0.1:8081")[1]
+    assert len(policies("counters.gallery", "application/pdf")) == 2     # a PDF is still not sandboxed
+
+    plain = [v for k, v in CONTENT_HEADERS if k == "Content-Security-Policy"]
+    for bad in (None, "", "evil.example; script-src *", "a\r\nSet-Cookie: x=1", "a b", "x" * 300, "host:port"):
+        assert policies(bad)[:2] == plain, bad                           # nothing of it is repeated
+
+    import urllib.request
+    httpd, base = _run_server()
+    try:
+        with urllib.request.urlopen(base + "/content/0", timeout=5) as r:
+            got = r.headers.get_all("Content-Security-Policy")
+        host = base.split("//", 1)[1]
+        assert f"http://{host}/content/" in got[1] and got[0].startswith("default-src 'self' http://" + host)
+    finally:
+        httpd.shutdown()
